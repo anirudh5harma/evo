@@ -512,7 +512,7 @@ Document:
 - **Benchmark determinism** -- one line, pick what fits:
   - `deterministic by construction` -- pure code, no randomness, no network
   - `uses LLMs with temp=0` -- expected to be deterministic in practice; flag if it isn't
-  - `sampling-based, variance expected` -- inherent noise; optimize will need multi-run strategies
+  - `sampling-based, variance expected` -- inherent noise; configure `score-repeats` / `score-aggregation` before optimization
 - Environment requirements discovered during validation
 - **Resource profile (for run sizing)** -- the binding resource one benchmark run needs (exclusive GPU/accelerator, peak memory, an exclusive port, a shared DB/fixture, or an external API rate limit / $-per-run), whether concurrent benchmark runs are safe on this backend or must serialize, and rough time/cost per run. `/evo:optimize` reads this to size each round (see `plugins/evo/skills/optimize/references/sizing-the-round.md`)
 - What each gate protects

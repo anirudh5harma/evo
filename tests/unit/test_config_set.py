@@ -76,6 +76,24 @@ class TestConfigSet(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cmd_config_set(_args("max-attempts", "abc"))
 
+    # --- score repeats --------------------------------------------------
+
+    def test_set_score_repeats(self):
+        cmd_config_set(_args("score-repeats", "3"))
+        self.assertEqual(load_config(self.root)["score_repeats"], 3)
+
+    def test_score_repeats_rejects_zero(self):
+        with self.assertRaises(RuntimeError):
+            cmd_config_set(_args("score-repeats", "0"))
+
+    def test_set_score_aggregation(self):
+        cmd_config_set(_args("score-aggregation", "median"))
+        self.assertEqual(load_config(self.root)["score_aggregation"], "median")
+
+    def test_score_aggregation_rejects_unknown(self):
+        with self.assertRaises(RuntimeError):
+            cmd_config_set(_args("score-aggregation", "stdev"))
+
     # --- gate -----------------------------------------------------------
 
     def test_set_gate(self):

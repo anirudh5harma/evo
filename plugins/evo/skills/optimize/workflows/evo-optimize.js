@@ -606,7 +606,7 @@ async function runBrief(brief, state) {
         const audit = await agent(auditPrompt(r.bestExpId), { schema: VERDICT, agentType: 'evo:verifier', phase: 'Verify', label: `audit:${r.bestExpId}` })
         valid = !!(audit && audit.valid)
         if (valid && (Number(state.verifyRepeats) || 1) > 1) {
-          log(`note: ${r.bestExpId} on a noisy benchmark (repeats=${state.verifyRepeats}); confirm-loop pending the evo rescore affordance — relying on the held-out gate`)
+          log(`note: ${r.bestExpId} on a noisy benchmark (repeats=${state.verifyRepeats}); ensure score-repeats / score-aggregation are configured so evo compares aggregated scores`)
         }
       }
     }

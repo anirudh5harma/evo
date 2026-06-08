@@ -71,6 +71,16 @@ class TestConfigGet(unittest.TestCase):
         out = _capture(cmd_config_get, argparse.Namespace(field="max-attempts", json=False))
         self.assertEqual(out.strip(), "9")
 
+    def test_get_returns_int_for_score_repeats(self):
+        cmd_config_set(argparse.Namespace(field="score-repeats", value="3"))
+        out = _capture(cmd_config_get, argparse.Namespace(field="score-repeats", json=False))
+        self.assertEqual(out.strip(), "3")
+
+    def test_get_returns_score_aggregation(self):
+        cmd_config_set(argparse.Namespace(field="score-aggregation", value="median"))
+        out = _capture(cmd_config_get, argparse.Namespace(field="score-aggregation", json=False))
+        self.assertEqual(out.strip(), "median")
+
     def test_get_emits_dict_for_frontier_strategy(self):
         cmd_config_set(argparse.Namespace(field="frontier-strategy", value="epsilon_greedy"))
         out = _capture(cmd_config_get, argparse.Namespace(field="frontier-strategy", json=True))

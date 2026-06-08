@@ -160,12 +160,12 @@ Some benchmarks have inherent noise (LLM calls, random sampling, concurrent exec
 
 Honest accounting of what this means today:
 
-- Current evo compares experiment scores directly and supports bounded retries for evaluated nodes, but it does **not** yet average across independent runs or use confidence intervals. A noisy benchmark can therefore commit a "lucky" experiment as a real improvement.
+- By default evo compares one benchmark run per experiment. For noisy benchmarks, opt into repeated scoring with `evo config set score-repeats N` and choose `evo config set score-aggregation mean|median|min|max`; evo aggregates those repeats before deciding whether an experiment beats its parent.
 - The held-out gate remains the only safety net against benchmark gaming and overfitting. It is mandatory whenever the benchmark was constructed from scratch (see "Required gate pairing" above).
-- Multi-run / variance-aware optimization is on the roadmap but not implemented yet. Until it lands, **noisy benchmarks should be expected to produce noisier optimization trees** -- some committed experiments will not reproduce.
+- Repeats reduce lucky-sample promotions but do not solve shared-resource contention. If one benchmark run saturates a GPU, port, database, or external rate limit, record that in the resource profile so `/evo:optimize` sizes/serializes the round appropriately.
 
 Record what you know about the benchmark's determinism in `.evo/project.md`, one line under "Benchmark determinism":
 
 - `deterministic by construction` -- pure code, no randomness, no network. Safest case.
 - `uses LLMs with temp=0` -- expected to be deterministic in practice; flag in project.md if observed runs disagree.
-- `sampling-based, variance expected` -- inherent noise. Optimization will be noisier; rely on the held-out gate as the truthful signal.
+- `sampling-based, variance expected` -- inherent noise. Configure `score-repeats` / `score-aggregation`, and rely on the held-out gate as the truthful signal.

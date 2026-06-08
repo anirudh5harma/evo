@@ -76,7 +76,8 @@ Settable / gettable fields:
 
 ```
 project-name | target | benchmark | metric | commit-strategy
-max-attempts | gate | frontier-strategy | default-orchestrator | task-skills
+max-attempts | score-repeats | score-aggregation | gate
+frontier-strategy | default-orchestrator | task-skills
 ```
 
 Examples:
@@ -84,6 +85,8 @@ Examples:
 ```bash
 evo config set metric max
 evo config set max-attempts 6
+evo config set score-repeats 3          # noisy benchmarks only; default is 1
+evo config set score-aggregation mean   # mean | median | min | max
 evo config set gate "pytest -q"            # empty string clears
 evo config set frontier-strategy epsilon_greedy
 evo config set frontier-strategy '{"kind": "top_k", "params": {"k": 4}}'

@@ -589,6 +589,8 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     print(f"metric: {data.get('metric', '')}")
     print(f"host: {get_host(root) or '<not set>'}")
     print(f"commit_strategy: {data.get('commit_strategy', 'all')}")
+    print(f"score_repeats: {data.get('score_repeats', 1)}")
+    print(f"score_aggregation: {data.get('score_aggregation', 'mean')}")
     print(f"default_autonomous: {str(bool(data.get('default_autonomous'))).lower()}")
     print(f"default_subagents_only: {str(bool(data.get('default_subagents_only'))).lower()}")
     print(f"default_orchestrator: {data.get('default_orchestrator') or 'prose'}")
@@ -613,6 +615,8 @@ _CONFIG_FIELD_TO_KEY: dict[str, str] = {
     "metric": "metric",
     "commit-strategy": "commit_strategy",
     "max-attempts": "max_attempts",
+    "score-repeats": "score_repeats",
+    "score-aggregation": "score_aggregation",
     "gate": "gate",
     "frontier-strategy": "frontier_strategy",
     "default-autonomous": "default_autonomous",
@@ -687,6 +691,19 @@ def cmd_config_set(args: argparse.Namespace) -> int:
             if attempts < 1:
                 raise RuntimeError("max-attempts must be a positive integer")
             config["max_attempts"] = attempts
+        elif args.field == "score-repeats":
+            try:
+                repeats = int(args.value)
+            except ValueError:
+                raise RuntimeError("score-repeats must be a positive integer")
+            if repeats < 1:
+                raise RuntimeError("score-repeats must be a positive integer")
+            config["score_repeats"] = repeats
+        elif args.field == "score-aggregation":
+            value = args.value.strip().lower()
+            if value not in {"mean", "median", "min", "max"}:
+                raise RuntimeError("score-aggregation must be one of: mean, median, min, max")
+            config["score_aggregation"] = value
         elif args.field == "per-exp-timeout":
             try:
                 seconds = int(args.value)
@@ -1791,6 +1808,75 @@ def _assert_tasks_aggregated(traces_dir: Path, parsed: Any) -> None:
             f"plugins/evo/skills/discover/references/inline_instrumentation.py "
             f"paste-in -- it does the aggregation for you.)"
         )
+
+
+def _score_repeat_settings(config: dict[str, Any]) -> tuple[int, str]:
+    try:
+        repeats = int(config.get("score_repeats", 1) or 1)
+    except (TypeError, ValueError):
+        raise RuntimeError("score_repeats must be a positive integer")
+    if repeats < 1:
+        raise RuntimeError("score_repeats must be a positive integer")
+    aggregation = str(config.get("score_aggregation", "mean") or "mean").lower()
+    if aggregation not in {"mean", "median", "min", "max"}:
+        raise RuntimeError("score_aggregation must be one of: mean, median, min, max")
+    return repeats, aggregation
+
+
+def _aggregate_numbers(values: list[float], aggregation: str) -> float:
+    if not values:
+        raise RuntimeError("cannot aggregate an empty score list")
+    ordered = sorted(float(v) for v in values)
+    if aggregation == "mean":
+        return sum(ordered) / len(ordered)
+    if aggregation == "median":
+        mid = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[mid]
+        return (ordered[mid - 1] + ordered[mid]) / 2
+    if aggregation == "min":
+        return ordered[0]
+    if aggregation == "max":
+        return ordered[-1]
+    raise RuntimeError("score_aggregation must be one of: mean, median, min, max")
+
+
+def _aggregate_repeat_results(
+    repeat_results: list[dict[str, Any]],
+    aggregation: str,
+) -> tuple[float, dict[str, Any] | None]:
+    scores = [float(r["score"]) for r in repeat_results]
+    aggregate_score = _aggregate_numbers(scores, aggregation)
+    parsed_values = [r.get("result") for r in repeat_results]
+    parsed_dicts = [p for p in parsed_values if isinstance(p, dict)]
+    if not parsed_dicts:
+        return aggregate_score, None
+
+    aggregate = dict(parsed_dicts[-1])
+    aggregate["score"] = aggregate_score
+
+    task_values: dict[str, list[float]] = {}
+    for parsed in parsed_dicts:
+        tasks = parsed.get("tasks")
+        if not isinstance(tasks, dict):
+            continue
+        for task_id, value in tasks.items():
+            try:
+                task_values.setdefault(str(task_id), []).append(float(value))
+            except (TypeError, ValueError):
+                continue
+    if task_values:
+        aggregate["tasks"] = {
+            task_id: _aggregate_numbers(values, aggregation)
+            for task_id, values in sorted(task_values.items())
+        }
+
+    aggregate["score_repeats"] = {
+        "count": len(scores),
+        "aggregation": aggregation,
+        "scores": scores,
+    }
+    return aggregate_score, aggregate
 
 
 def _finalize_result(root: Path, exp_id: str, node: dict, score: float | None, status: str, extra: dict | None = None) -> None:
@@ -2910,6 +2996,7 @@ def _cmd_run_impl(
     result_path = a_dir / "result.json"
     metric = config["metric"]
     parent_score = _resolve_parent_score(graph, node["parent"])
+    score_repeats, score_aggregation = _score_repeat_settings(config)
 
     # In remote mode the workspace lives inside the sandbox; the benchmark
     # writes to sandbox-local paths and we fetch artifacts back to local
@@ -3093,7 +3180,9 @@ def _cmd_run_impl(
 
         # Run benchmark via sh -c so the user-provided command string
         # (with placeholders interpolated) executes through a shell, same
-        # semantics as before.
+        # semantics as before. Noisy workspaces may opt into repeated
+        # samples; evo aggregates those samples before comparing to parent.
+        repeat_records: list[dict[str, Any]] = []
         if benchmark_completed:
             print(
                 f"RECOVERING {args.exp_id} attempt={attempt_n} "
@@ -3101,6 +3190,8 @@ def _cmd_run_impl(
             )
             bench = None
         elif resume_journal:
+            if score_repeats > 1:
+                raise RuntimeError("score_repeats_resume_unsupported")
             print(
                 f"RECOVERING {args.exp_id} attempt={attempt_n} "
                 f"process={resume_journal['process_id']} "
@@ -3128,45 +3219,108 @@ def _cmd_run_impl(
             _write_attempt_state(
                 root, args.exp_id, attempt_n,
                 phase="benchmark", status="running", started_at=started_at,
+                extra={
+                    "score_repeats": score_repeats,
+                    "score_aggregation": score_aggregation,
+                },
             )
-            bench = executor.stream(
-                ["sh", "-c", benchmark_cmd],
-                cwd=run_cwd, env=env, timeout=args.timeout,
-                stdout_path=benchmark_log, stderr_path=benchmark_err,
-                mirror_remote_dir=sandbox_traces_dir if remote else None,
-                mirror_local_dir=traces_dir if remote else None,
-                mirror_dirs=[(sandbox_checkpoint_dir, checkpoint_dir)] if remote else None,
-            )
-        if bench is not None and bench.timed_out:
-            raise RuntimeError("benchmark_timeout")
-        if bench is not None and (bench.exit_code or 0) != 0:
-            benchmark_record = {"command": benchmark_cmd, "returncode": bench.exit_code, "result": None}
-            # Try to fetch result.json + traces back even on failure --
-            # the benchmark may have written something useful before
-            # crashing.
-            if remote:
-                _fetch_remote_artifacts(executor, sandbox_result_path,
-                                        sandbox_traces_dir, result_path, traces_dir)
-                executor.fetch_dir(sandbox_checkpoint_dir, checkpoint_dir)
-                infra_error = _remote_infra_error_for_log(benchmark_log)
-                if infra_error is not None:
-                    raise RuntimeError(f"remote_infra_failure:{infra_error}")
-            raise RuntimeError(f"benchmark_exit_{bench.exit_code}")
+            if score_repeats > 1:
+                benchmark_log.write_text("", encoding="utf-8")
+                benchmark_err.write_text("", encoding="utf-8")
+            for repeat_i in range(1, score_repeats + 1):
+                repeat_dir = a_dir / "repeats" / f"{repeat_i:03d}"
+                if score_repeats > 1:
+                    repeat_dir.mkdir(parents=True, exist_ok=True)
+                    stdout_path = repeat_dir / "benchmark.log"
+                    stderr_path = repeat_dir / "benchmark_err.log"
+                    if result_path.exists():
+                        result_path.unlink()
+                    if traces_dir.exists():
+                        shutil.rmtree(traces_dir)
+                    traces_dir.mkdir(parents=True, exist_ok=True)
+                    if remote:
+                        executor.run(
+                            ["rm", "-rf", sandbox_result_path, sandbox_traces_dir],
+                            cwd=worktree,
+                        )
+                        executor.run(["mkdir", "-p", sandbox_traces_dir], cwd=worktree)
+                else:
+                    stdout_path = benchmark_log
+                    stderr_path = benchmark_err
 
-        # Pull result.json + traces from the sandbox (no-op for local).
-        if remote and not benchmark_completed:
-            _write_attempt_state(
-                root, args.exp_id, attempt_n,
-                phase="artifacts", status="running", started_at=started_at,
-            )
-            _fetch_remote_artifacts(executor, sandbox_result_path,
-                                    sandbox_traces_dir, result_path, traces_dir)
-            executor.fetch_dir(sandbox_checkpoint_dir, checkpoint_dir)
-            _write_attempt_state(
-                root, args.exp_id, attempt_n,
-                phase="artifacts", status="completed", started_at=started_at,
-            )
-        elif not benchmark_completed:
+                bench = executor.stream(
+                    ["sh", "-c", benchmark_cmd],
+                    cwd=run_cwd, env=env, timeout=args.timeout,
+                    stdout_path=stdout_path, stderr_path=stderr_path,
+                    mirror_remote_dir=sandbox_traces_dir if remote else None,
+                    mirror_local_dir=traces_dir if remote else None,
+                    mirror_dirs=[(sandbox_checkpoint_dir, checkpoint_dir)] if remote else None,
+                )
+                if bench.timed_out:
+                    raise RuntimeError("benchmark_timeout")
+                if (bench.exit_code or 0) != 0:
+                    benchmark_record = {
+                        "command": benchmark_cmd,
+                        "returncode": bench.exit_code,
+                        "result": None,
+                        "repeats": repeat_records,
+                    }
+                    # Try to fetch result.json + traces back even on failure --
+                    # the benchmark may have written something useful before
+                    # crashing.
+                    if remote:
+                        _fetch_remote_artifacts(executor, sandbox_result_path,
+                                                sandbox_traces_dir, result_path, traces_dir)
+                        executor.fetch_dir(sandbox_checkpoint_dir, checkpoint_dir)
+                        infra_error = _remote_infra_error_for_log(stdout_path)
+                        if infra_error is not None:
+                            raise RuntimeError(f"remote_infra_failure:{infra_error}")
+                    raise RuntimeError(f"benchmark_exit_{bench.exit_code}")
+
+                # Pull result.json + traces from the sandbox (no-op for local).
+                if remote:
+                    _write_attempt_state(
+                        root, args.exp_id, attempt_n,
+                        phase="artifacts", status="running", started_at=started_at,
+                    )
+                    _fetch_remote_artifacts(executor, sandbox_result_path,
+                                            sandbox_traces_dir, result_path, traces_dir)
+                    executor.fetch_dir(sandbox_checkpoint_dir, checkpoint_dir)
+
+                if score_repeats > 1:
+                    repeat_score, repeat_parsed = load_result(result_path, bench.stdout)
+                    repeat_record = {
+                        "repeat": repeat_i,
+                        "score": repeat_score,
+                        "result": repeat_parsed,
+                        "stdout_log": stdout_path.relative_to(a_dir).as_posix(),
+                        "stderr_log": stderr_path.relative_to(a_dir).as_posix(),
+                    }
+                    if result_path.exists():
+                        shutil.copy2(result_path, repeat_dir / "result.json")
+                        repeat_record["result_path"] = (
+                            repeat_dir / "result.json"
+                        ).relative_to(a_dir).as_posix()
+                    if traces_dir.exists():
+                        repeat_traces = repeat_dir / "traces"
+                        if repeat_traces.exists():
+                            shutil.rmtree(repeat_traces)
+                        shutil.copytree(traces_dir, repeat_traces)
+                        repeat_record["traces_dir"] = repeat_traces.relative_to(a_dir).as_posix()
+                    repeat_records.append(repeat_record)
+                    repeat_stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                    repeat_stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+                    with benchmark_log.open("a", encoding="utf-8") as out_f:
+                        out_f.write(f"===== repeat {repeat_i}/{score_repeats} stdout =====\n")
+                        out_f.write(repeat_stdout)
+                        if repeat_stdout and not repeat_stdout.endswith("\n"):
+                            out_f.write("\n")
+                    with benchmark_err.open("a", encoding="utf-8") as err_f:
+                        err_f.write(f"===== repeat {repeat_i}/{score_repeats} stderr =====\n")
+                        err_f.write(repeat_stderr)
+                        if repeat_stderr and not repeat_stderr.endswith("\n"):
+                            err_f.write("\n")
+
             _write_attempt_state(
                 root, args.exp_id, attempt_n,
                 phase="benchmark", status="completed", started_at=started_at,
@@ -3176,15 +3330,27 @@ def _cmd_run_impl(
             benchmark_log.read_text(encoding="utf-8", errors="replace")
             if benchmark_log.exists() else ""
         )
-        score, parsed = load_result(result_path, bench_stdout)
+        if repeat_records:
+            score, parsed = _aggregate_repeat_results(repeat_records, score_aggregation)
+            if parsed is not None:
+                atomic_write_json(result_path, parsed)
+        else:
+            score, parsed = load_result(result_path, bench_stdout)
         benchmark_record = {"command": benchmark_cmd, "returncode": 0, "result": parsed}
+        if score_repeats > 1:
+            benchmark_record["repeats"] = repeat_records
+            benchmark_record["score_aggregation"] = score_aggregation
         _assert_tasks_aggregated(traces_dir, parsed)
 
         _write_attempt_state(
             root, args.exp_id, attempt_n,
             phase="artifacts" if remote else "benchmark",
             status="completed", started_at=started_at,
-            extra={"score": score},
+            extra={
+                "score": score,
+                "score_repeats": score_repeats,
+                "score_aggregation": score_aggregation,
+            },
         )
 
         _write_attempt_state(
@@ -5934,6 +6100,8 @@ def build_parser() -> argparse.ArgumentParser:
             "metric",
             "commit-strategy",
             "max-attempts",
+            "score-repeats",
+            "score-aggregation",
             "gate",
             "frontier-strategy",
             "default-autonomous",
@@ -5949,6 +6117,7 @@ def build_parser() -> argparse.ArgumentParser:
             "field value. For frontier-strategy pass the kind (e.g. 'argmax', "
             "'epsilon_greedy') or a JSON object like '{\"kind\": ..., \"params\": {...}}'. "
             "For gate pass the command string (empty string clears it). For "
+            "score-aggregation pass mean, median, min, or max. For "
             "default-autonomous / default-subagents-only pass on or off. For "
             "default-orchestrator pass 'prose' or 'workflow'."
         ),
@@ -5967,6 +6136,8 @@ def build_parser() -> argparse.ArgumentParser:
             "metric",
             "commit-strategy",
             "max-attempts",
+            "score-repeats",
+            "score-aggregation",
             "gate",
             "frontier-strategy",
             "default-autonomous",

@@ -249,6 +249,81 @@ Path(os.environ["EVO_RESULT_PATH"]).write_text(json.dumps({"score": 1.0}), encod
         shutdown_dashboard(tmp_path)
 
 
+def test_score_repeats_aggregate_before_comparing_to_parent(tmp_path: Path) -> None:
+    init_repo(tmp_path)
+    write(tmp_path / "agent.py", 'STATE = "baseline"\n')
+    write(
+        tmp_path / "eval.py",
+        """from __future__ import annotations
+import json
+import os
+import sys
+from pathlib import Path
+
+worktree = Path(sys.argv[1])
+state = (worktree / "agent.py").read_text(encoding="utf-8")
+attempt_dir = Path(os.environ["EVO_RESULT_PATH"]).parent
+counter_path = attempt_dir / "repeat-counter.txt"
+counter = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
+counter_path.write_text(str(counter + 1), encoding="utf-8")
+
+if "candidate" in state:
+    # Lucky first sample, then regression. Single-run scoring would promote it.
+    score = [1.0, 0.0, 0.0][counter]
+else:
+    score = 0.5
+
+Path(os.environ["EVO_RESULT_PATH"]).write_text(
+    json.dumps({"score": score, "tasks": {"0": score}}),
+    encoding="utf-8",
+)
+""",
+    )
+    run(["git", "add", "."], cwd=tmp_path)
+    run(["git", "commit", "-m", "fixture: noisy benchmark"], cwd=tmp_path)
+
+    try:
+        evo(
+            [
+                "init",
+                "--target", "agent.py",
+                "--benchmark", "python3 eval.py {worktree}",
+                "--metric", "max",
+                "--host", "generic", "--per-exp-timeout", "1800",
+            ],
+            cwd=tmp_path,
+        )
+        evo(["new", "--parent", "root", "-m", "baseline"], cwd=tmp_path)
+        baseline = evo(["run", "exp_0000"], cwd=tmp_path)
+        assert "COMMITTED exp_0000 0.5" in baseline.stdout
+
+        evo(["config", "set", "score-repeats", "3"], cwd=tmp_path)
+        evo(["config", "set", "score-aggregation", "mean"], cwd=tmp_path)
+        evo(["new", "--parent", "exp_0000", "-m", "lucky noisy child"], cwd=tmp_path)
+        graph = json.loads((tmp_path / ".evo" / "run_0000" / "graph.json").read_text(encoding="utf-8"))
+        child_worktree = Path(graph["nodes"]["exp_0001"]["worktree"])
+        write(child_worktree / "agent.py", 'STATE = "candidate"\n')
+
+        result = evo(["run", "exp_0001"], cwd=tmp_path)
+        assert "EVALUATED exp_0001" in result.stdout
+        assert "score_regressed (parent=0.5)" in result.stdout
+
+        graph = json.loads((tmp_path / ".evo" / "run_0000" / "graph.json").read_text(encoding="utf-8"))
+        node = graph["nodes"]["exp_0001"]
+        assert node["status"] == "evaluated"
+        assert node["score"] == pytest.approx(1.0 / 3.0)
+        assert node["benchmark_result"]["score_repeats"]["scores"] == [1.0, 0.0, 0.0]
+
+        attempt = tmp_path / ".evo" / "run_0000" / "experiments" / "exp_0001" / "attempts" / "001"
+        outcome = json.loads((attempt / "outcome.json").read_text(encoding="utf-8"))
+        assert outcome["score"] == pytest.approx(1.0 / 3.0)
+        assert len(outcome["benchmark"]["repeats"]) == 3
+        assert outcome["benchmark"]["score_aggregation"] == "mean"
+        assert (attempt / "repeats" / "001" / "benchmark.log").exists()
+    finally:
+        shutdown_dashboard(tmp_path)
+
+
 def test_cli_config_show_and_set_basic_fields(tmp_path: Path) -> None:
     init_repo(tmp_path)
     write(tmp_path / "agent.py", 'STATE = "baseline"\n')
